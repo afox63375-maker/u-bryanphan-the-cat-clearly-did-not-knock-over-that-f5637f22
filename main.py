@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """The Cat Clearly Did Not Knock Over That Mug.
 
-A single deterministic 1024x1024 PNG, drawn with a hand-written
-rasteriser and PNG encoder. Python standard library only.
+A single square picture rendered with the Python standard library only.
+Shapes are scanline-rasterised into an RGB buffer at 2x resolution and
+box-downsampled to 1024x1024, which gives smooth anti-aliased edges.
+The PNG container is written by hand (zlib + struct); no image library
+is involved at any point.
 
-Scene: a large orange house cat sits in its very best "good child"
-pose -- front paws together, tail curled neatly, halo slightly
-askew -- wearing the widest, most innocent eyes it can manage,
-while a huge coffee mug lies on its side in the foreground and a
-trail of coffee paw prints leads straight back to the suspect.
+Scene: a very composed orange tabby sits bolt upright at a kitchen
+table, one paw pressed to its own chest, the other frozen mid-air
+pointedly not touching the large mug lying on its side beside it.
+Coffee is still pouring into a glossy puddle, and two coffee
+paw-prints trail from the puddle straight back to the cat.
 """
 
 import math
@@ -17,491 +20,564 @@ import struct
 import zlib
 
 SIZE = 1024          # final image is SIZE x SIZE
-SS = 2               # supersampling factor for anti-aliasing
-W = SIZE * SS        # internal raster width/height
+SS = 2               # supersampling factor while drawing
+W = SIZE * SS        # drawing-buffer width/height
 
 
-def _clamp(v):
-    return 0 if v < 0 else 255 if v > 255 else int(v)
+def lerp(a, b, t):
+    return a + (b - a) * t
+
+
+def mix(c1, c2, t):
+    """Blend two RGB tuples."""
+    return (int(lerp(c1[0], c2[0], t)),
+            int(lerp(c1[1], c2[1], t)),
+            int(lerp(c1[2], c2[2], t)))
 
 
 class Canvas:
-    """An RGB raster with a small set of filled-shape primitives.
+    """An RGB pixel buffer with scanline shape rasterisation.
 
-    All public coordinates are given in final-image (1024) space and
-    scaled up internally, so the drawing code reads like the picture.
+    All public coordinates are in final-image (1024) space; they are
+    scaled by SS internally.
     """
 
-    def __init__(self, colour):
-        self.px = bytearray(bytes(colour) * (W * W))
-        self._blend_tables = {}
+    def __init__(self):
+        self.buf = bytearray(W * W * 3)
 
-    # -- low level ---------------------------------------------------
-    def _put(self, x, y, colour):
-        if 0 <= x < W and 0 <= y < W:
-            i = (y * W + x) * 3
-            self.px[i] = colour[0]
-            self.px[i + 1] = colour[1]
-            self.px[i + 2] = colour[2]
-
-    def _blend(self, x, y, colour, alpha):
-        if 0 <= x < W and 0 <= y < W:
-            i = (y * W + x) * 3
+    # -- low level -----------------------------------------------------
+    def _span(self, y, x0, x1, color, alpha=1.0):
+        """Fill one horizontal run on drawing-buffer row y."""
+        if y < 0 or y >= W:
+            return
+        x0 = max(0, x0)
+        x1 = min(W - 1, x1)
+        if x1 < x0:
+            return
+        base = y * W * 3
+        if alpha >= 0.999:
+            seg = bytes(color) * (x1 - x0 + 1)
+            self.buf[base + x0 * 3: base + (x1 + 1) * 3] = seg
+        else:
             inv = 1.0 - alpha
-            self.px[i] = _clamp(self.px[i] * inv + colour[0] * alpha)
-            self.px[i + 1] = _clamp(self.px[i + 1] * inv + colour[1] * alpha)
-            self.px[i + 2] = _clamp(self.px[i + 2] * inv + colour[2] * alpha)
+            r, g, b = color
+            buf = self.buf
+            for x in range(x0, x1 + 1):
+                i = base + x * 3
+                buf[i] = int(buf[i] * inv + r * alpha)
+                buf[i + 1] = int(buf[i + 1] * inv + g * alpha)
+                buf[i + 2] = int(buf[i + 2] * inv + b * alpha)
 
-    def _scan(self, x0, y0, x1, y1, test, colour, alpha=1.0):
-        """Fill every internal pixel in the box for which test() holds.
-
-        test receives coordinates in 1024-space.
-        """
-        ix0 = max(0, int(math.floor(x0 * SS)))
-        iy0 = max(0, int(math.floor(y0 * SS)))
-        ix1 = min(W - 1, int(math.ceil(x1 * SS)))
-        iy1 = min(W - 1, int(math.ceil(y1 * SS)))
-        for iy in range(iy0, iy1 + 1):
-            fy = (iy + 0.5) / SS
-            row = iy * W
-            for ix in range(ix0, ix1 + 1):
-                fx = (ix + 0.5) / SS
-                if test(fx, fy):
-                    if alpha >= 1.0:
-                        i = (row + ix) * 3
-                        self.px[i] = colour[0]
-                        self.px[i + 1] = colour[1]
-                        self.px[i + 2] = colour[2]
-                    else:
-                        self._blend(ix, iy, colour, alpha)
+    @staticmethod
+    def _clip_interval(y, clip):
+        """X interval of a clip ellipse (cx, cy, rx, ry) on row y,
+        in drawing-buffer coordinates, or None."""
+        cx, cy, rx, ry = (v * SS for v in clip)
+        dy = (y - cy) / ry
+        if dy <= -1.0 or dy >= 1.0:
+            return None
+        dx = rx * math.sqrt(1.0 - dy * dy)
+        return (cx - dx, cx + dx)
 
     # -- shapes --------------------------------------------------------
-    def _span(self, iy, fx0, fx1, colour, alpha):
-        """Fill one internal row between two 1024-space x coordinates."""
-        ix0 = max(0, int(math.ceil(fx0 * SS - 0.5)))
-        ix1 = min(W - 1, int(math.floor(fx1 * SS - 0.5)))
-        if ix1 < ix0:
-            return
-        base = iy * W * 3
-        start = base + ix0 * 3
-        end = base + (ix1 + 1) * 3
-        if alpha >= 1.0:
-            self.px[start:end] = bytes(colour) * (ix1 - ix0 + 1)
-        else:
-            # Blending a fixed colour at a fixed alpha is a pure
-            # byte->byte map per channel, so cache translation
-            # tables and let bytes.translate do the work in C.
-            key = (colour, alpha)
-            tables = self._blend_tables.get(key)
-            if tables is None:
-                inv = 1.0 - alpha
-                tables = tuple(
-                    bytes(_clamp(v * inv + colour[ch] * alpha)
-                          for v in range(256))
-                    for ch in range(3))
-                self._blend_tables[key] = tables
-            seg = bytearray(self.px[start:end])
-            for ch in range(3):
-                seg[ch::3] = seg[ch::3].translate(tables[ch])
-            self.px[start:end] = seg
+    def rect(self, x, y, w, h, color, alpha=1.0):
+        x0, x1 = int(x * SS), int((x + w) * SS) - 1
+        for yy in range(int(y * SS), int((y + h) * SS)):
+            self._span(yy, x0, x1, color, alpha)
 
-    def rect(self, x0, y0, x1, y1, colour, alpha=1.0):
-        iy0 = max(0, int(math.ceil(y0 * SS - 0.5)))
-        iy1 = min(W - 1, int(math.floor(y1 * SS - 0.5)))
-        for iy in range(iy0, iy1 + 1):
-            self._span(iy, x0, x1, colour, alpha)
+    def vgradient(self, x, y, w, h, top, bottom):
+        """Vertical gradient rectangle."""
+        y0, y1 = int(y * SS), int((y + h) * SS)
+        x0, x1 = int(x * SS), int((x + w) * SS) - 1
+        span = max(1, y1 - y0 - 1)
+        for yy in range(y0, y1):
+            self._span(yy, x0, x1, mix(top, bottom, (yy - y0) / span))
 
-    def _ellipse_span(self, cx, cy, rx, ry, angle, fy, limit=1.0):
-        """x-interval where the (rotated) ellipse covers row fy, or None.
-
-        Solves u^2 + v^2 <= limit as a quadratic in dx for fixed dy.
-        """
-        ca = math.cos(angle)
-        sa = math.sin(angle)
-        dy = fy - cy
-        a = (ca / rx) ** 2 + (sa / ry) ** 2
-        b = 2.0 * dy * ca * sa * (1.0 / rx ** 2 - 1.0 / ry ** 2)
-        c = dy * dy * ((sa / rx) ** 2 + (ca / ry) ** 2) - limit
-        disc = b * b - 4.0 * a * c
-        if disc < 0.0:
-            return None
-        root = math.sqrt(disc)
-        return (cx + (-b - root) / (2.0 * a), cx + (-b + root) / (2.0 * a))
-
-    def ellipse(self, cx, cy, rx, ry, colour, alpha=1.0, angle=0.0):
-        reach = max(rx, ry) + 2
-        iy0 = max(0, int(math.floor((cy - reach) * SS)))
-        iy1 = min(W - 1, int(math.ceil((cy + reach) * SS)))
-        for iy in range(iy0, iy1 + 1):
-            span = self._ellipse_span(cx, cy, rx, ry, angle,
-                                      (iy + 0.5) / SS)
-            if span:
-                self._span(iy, span[0], span[1], colour, alpha)
-
-    def ring(self, cx, cy, rx, ry, thickness, colour, alpha=1.0, angle=0.0):
-        """Elliptical outline (used for the halo and the mug handle)."""
-        inner = 1.0 - thickness / max(rx, ry)
-        reach = max(rx, ry) + thickness + 2
-        iy0 = max(0, int(math.floor((cy - reach) * SS)))
-        iy1 = min(W - 1, int(math.ceil((cy + reach) * SS)))
-        for iy in range(iy0, iy1 + 1):
-            fy = (iy + 0.5) / SS
-            outer = self._ellipse_span(cx, cy, rx, ry, angle, fy)
-            if not outer:
+    def ellipse(self, cx, cy, rx, ry, color, alpha=1.0, rot=0.0,
+                clip=None, grad=None):
+        """Filled ellipse, optionally rotated (radians), clipped to an
+        axis-aligned ellipse, or filled with a vertical gradient
+        grad=(top_color, bottom_color)."""
+        cx, cy, rx, ry = cx * SS, cy * SS, rx * SS, ry * SS
+        reach = math.hypot(rx, ry) + 2
+        cosr, sinr = math.cos(rot), math.sin(rot)
+        y_lo = max(0, int(cy - reach))
+        y_hi = min(W - 1, int(cy + reach))
+        for y in range(y_lo, y_hi + 1):
+            dy = y - cy
+            # Solve ((dx cos + dy sin)/rx)^2 + ((-dx sin + dy cos)/ry)^2 = 1
+            a = (cosr / rx) ** 2 + (sinr / ry) ** 2
+            b = 2.0 * dy * sinr * cosr * (1.0 / rx ** 2 - 1.0 / ry ** 2)
+            c = dy * dy * ((sinr / rx) ** 2 + (cosr / ry) ** 2) - 1.0
+            disc = b * b - 4.0 * a * c
+            if disc < 0:
                 continue
-            hole = self._ellipse_span(cx, cy, rx, ry, angle, fy,
-                                      inner * inner)
-            if hole:
-                self._span(iy, outer[0], hole[0], colour, alpha)
-                self._span(iy, hole[1], outer[1], colour, alpha)
-            else:
-                self._span(iy, outer[0], outer[1], colour, alpha)
+            root = math.sqrt(disc)
+            x0 = cx + (-b - root) / (2.0 * a)
+            x1 = cx + (-b + root) / (2.0 * a)
+            if clip is not None:
+                iv = self._clip_interval(y, clip)
+                if iv is None:
+                    continue
+                x0, x1 = max(x0, iv[0]), min(x1, iv[1])
+            col = color
+            if grad is not None:
+                t = min(1.0, max(0.0, (y - (cy - ry)) / (2.0 * ry)))
+                col = mix(grad[0], grad[1], t)
+            self._span(y, int(math.ceil(x0)), int(math.floor(x1)),
+                       col, alpha)
 
-    def polygon(self, points, colour, alpha=1.0):
-        ys = [p[1] for p in points]
-        n = len(points)
-        iy0 = max(0, int(math.floor(min(ys) * SS)))
-        iy1 = min(W - 1, int(math.ceil(max(ys) * SS)))
-        for iy in range(iy0, iy1 + 1):
-            fy = (iy + 0.5) / SS
-            hits = []
-            j = n - 1
+    def polygon(self, points, color, alpha=1.0, clip=None):
+        """Filled polygon from (x, y) points in image space."""
+        pts = [(x * SS, y * SS) for x, y in points]
+        ys = [p[1] for p in pts]
+        y_lo = max(0, int(min(ys)))
+        y_hi = min(W - 1, int(max(ys)))
+        n = len(pts)
+        for y in range(y_lo, y_hi + 1):
+            yc = y + 0.5
+            nodes = []
             for i in range(n):
-                xi, yi = points[i]
-                xj, yj = points[j]
-                if (yi > fy) != (yj > fy):
-                    hits.append(xi + (fy - yi) * (xj - xi) / (yj - yi))
-                j = i
-            hits.sort()
-            for k in range(0, len(hits) - 1, 2):
-                self._span(iy, hits[k], hits[k + 1], colour, alpha)
-
-    def thick_line(self, x0, y0, x1, y1, width, colour, alpha=1.0):
-        half = width / 2.0
-        dx = x1 - x0
-        dy = y1 - y0
-        length2 = dx * dx + dy * dy or 1.0
-
-        def test(fx, fy):
-            t = ((fx - x0) * dx + (fy - y0) * dy) / length2
-            t = 0.0 if t < 0.0 else 1.0 if t > 1.0 else t
-            px = x0 + t * dx
-            py = y0 + t * dy
-            return (fx - px) ** 2 + (fy - py) ** 2 <= half * half
-
-        pad = half + 2
-        self._scan(min(x0, x1) - pad, min(y0, y1) - pad,
-                   max(x0, x1) + pad, max(y0, y1) + pad,
-                   test, colour, alpha)
-
-    def arc(self, cx, cy, rx, ry, start_deg, end_deg, width, colour,
-            alpha=1.0):
-        """A stroked elliptical arc, drawn as short thick segments."""
-        steps = max(8, int(abs(end_deg - start_deg) / 4))
-        prev = None
-        for s in range(steps + 1):
-            a = math.radians(start_deg + (end_deg - start_deg) * s / steps)
-            pt = (cx + rx * math.cos(a), cy + ry * math.sin(a))
-            if prev is not None:
-                self.thick_line(prev[0], prev[1], pt[0], pt[1],
-                                width, colour, alpha)
-            prev = pt
-
-    def rounded_rect(self, x0, y0, x1, y1, radius, colour, alpha=1.0):
-        r = min(radius, (x1 - x0) / 2.0, (y1 - y0) / 2.0)
-        iy0 = max(0, int(math.floor(y0 * SS)))
-        iy1 = min(W - 1, int(math.ceil(y1 * SS)))
-        for iy in range(iy0, iy1 + 1):
-            fy = (iy + 0.5) / SS
-            if fy < y0 or fy > y1:
+                x1, y1 = pts[i]
+                x2, y2 = pts[(i + 1) % n]
+                if (y1 <= yc < y2) or (y2 <= yc < y1):
+                    nodes.append(x1 + (yc - y1) * (x2 - x1) / (y2 - y1))
+            if len(nodes) < 2:
                 continue
-            cy = min(max(fy, y0 + r), y1 - r)
-            dy = fy - cy
-            inset = r - math.sqrt(max(0.0, r * r - dy * dy))
-            self._span(iy, x0 + inset, x1 - inset, colour, alpha)
+            nodes.sort()
+            iv = self._clip_interval(y, clip) if clip else None
+            if clip is not None and iv is None:
+                continue
+            for i in range(0, len(nodes) - 1, 2):
+                x0, x1 = nodes[i], nodes[i + 1]
+                if iv is not None:
+                    x0, x1 = max(x0, iv[0]), min(x1, iv[1])
+                self._span(y, int(math.ceil(x0)), int(math.floor(x1)),
+                           color, alpha)
 
-    # -- finishing -----------------------------------------------------
+    def thick_line(self, points, width, color, alpha=1.0, clip=None):
+        """A polyline stroked with round joints and caps."""
+        r = width / 2.0
+        for i in range(len(points) - 1):
+            (x1, y1), (x2, y2) = points[i], points[i + 1]
+            dx, dy = x2 - x1, y2 - y1
+            length = math.hypot(dx, dy) or 1.0
+            nx, ny = -dy / length * r, dx / length * r
+            self.polygon([(x1 + nx, y1 + ny), (x2 + nx, y2 + ny),
+                          (x2 - nx, y2 - ny), (x1 - nx, y1 - ny)],
+                         color, alpha, clip)
+        for x, y in points:
+            self.ellipse(x, y, r, r, color, alpha, clip=clip)
+
+    def bezier(self, p0, p1, p2, p3=None, steps=40):
+        """Sample a quadratic (p3 None) or cubic Bezier curve."""
+        pts = []
+        for i in range(steps + 1):
+            t = i / steps
+            u = 1.0 - t
+            if p3 is None:
+                x = u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0]
+                y = u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1]
+            else:
+                x = (u ** 3 * p0[0] + 3 * u * u * t * p1[0]
+                     + 3 * u * t * t * p2[0] + t ** 3 * p3[0])
+                y = (u ** 3 * p0[1] + 3 * u * u * t * p1[1]
+                     + 3 * u * t * t * p2[1] + t ** 3 * p3[1])
+            pts.append((x, y))
+        return pts
+
+    def curve(self, p0, p1, p2, width, color, alpha=1.0, p3=None,
+              clip=None):
+        """Stroked Bezier curve."""
+        self.thick_line(self.bezier(p0, p1, p2, p3), width, color,
+                        alpha, clip)
+
+    def blob(self, cx, cy, rx, ry, wobbles, color, alpha=1.0):
+        """An irregular rounded blob (puddles, splashes)."""
+        pts = []
+        steps = 72
+        for i in range(steps):
+            ang = 2.0 * math.pi * i / steps
+            f = 1.0
+            for freq, amp, phase in wobbles:
+                f += amp * math.sin(freq * ang + phase)
+            pts.append((cx + rx * f * math.cos(ang),
+                        cy + ry * f * math.sin(ang)))
+        self.polygon(pts, color, alpha)
+
+    # -- output --------------------------------------------------------
     def downsample(self):
-        """Box-average the supersampled raster down to SIZE x SIZE."""
+        """Box-downsample the SS buffer to SIZE x SIZE, with a gentle
+        vignette folded in."""
+        src = self.buf
         out = bytearray(SIZE * SIZE * 3)
-        src = self.px
-        stride = W * 3
+        half = SIZE / 2.0
         for y in range(SIZE):
-            top = (y * SS) * stride
+            row0 = (2 * y) * W * 3
+            row1 = (2 * y + 1) * W * 3
+            orow = y * SIZE * 3
+            dy = (y - half) / half
             for x in range(SIZE):
-                i = top + x * SS * 3
-                o = (y * SIZE + x) * 3
-                for c in range(3):
-                    total = (src[i + c] + src[i + 3 + c]
-                             + src[i + stride + c] + src[i + stride + 3 + c])
-                    out[o + c] = (total + 2) // 4
-        return bytes(out)
+                i0 = row0 + 6 * x
+                i1 = row1 + 6 * x
+                o = orow + 3 * x
+                dx = (x - half) / half
+                d2 = dx * dx + dy * dy
+                vig = 1.0 - 0.16 * max(0.0, d2 - 0.55)
+                out[o] = int((src[i0] + src[i0 + 3] + src[i1]
+                              + src[i1 + 3]) * 0.25 * vig)
+                out[o + 1] = int((src[i0 + 1] + src[i0 + 4] + src[i1 + 1]
+                                  + src[i1 + 4]) * 0.25 * vig)
+                out[o + 2] = int((src[i0 + 2] + src[i0 + 5] + src[i1 + 2]
+                                  + src[i1 + 5]) * 0.25 * vig)
+        return out
 
 
-# A tiny hand-drawn 5x7 bitmap font -- only the glyphs the wall sign
-# needs, each row a 5-bit string. Drawn as chunky squares so the
-# words stay perfectly legible at thumbnail size.
-GLYPHS = {
-    "I": ("01110", "00100", "00100", "00100", "00100", "00100", "01110"),
-    "W": ("10001", "10001", "10001", "10101", "10101", "11011", "10001"),
-    "A": ("01110", "10001", "10001", "11111", "10001", "10001", "10001"),
-    "S": ("01111", "10000", "10000", "01110", "00001", "00001", "11110"),
-    "N": ("10001", "11001", "10101", "10011", "10001", "10001", "10001"),
-    "E": ("11111", "10000", "10000", "11110", "10000", "10000", "11111"),
-    "V": ("10001", "10001", "10001", "10001", "10001", "01010", "00100"),
-    "R": ("11110", "10001", "10001", "11110", "10100", "10010", "10001"),
-    "H": ("10001", "10001", "10001", "11111", "10001", "10001", "10001"),
-    ".": ("00000", "00000", "00000", "00000", "00000", "01100", "01100"),
-    " ": ("00000",) * 7,
-}
-
-
-def draw_text(canvas, text, cx, top, cell, colour):
-    """Draw centred bitmap text; `cell` is the size of one font pixel."""
-    width = (len(text) * 6 - 1) * cell
-    x = cx - width / 2.0
-    for ch in text:
-        glyph = GLYPHS[ch]
-        for row_i, row in enumerate(glyph):
-            for col_i, bit in enumerate(row):
-                if bit == "1":
-                    px = x + col_i * cell
-                    py = top + row_i * cell
-                    canvas.rect(px, py, px + cell, py + cell, colour)
-        x += 6 * cell
-
-
-# ----------------------------------------------------------------------
-# Palette: a warm, dark kitchen so the bright orange cat pops, and a
-# red mug so the crime scene reads instantly from a thumbnail.
-# ----------------------------------------------------------------------
-WALL = (34, 70, 80)
-WALL_DARK = (27, 56, 66)
-TABLE = (150, 96, 56)
-TABLE_DARK = (122, 75, 42)
-CREAM = (252, 240, 214)
-CAT = (244, 154, 62)
-CAT_DARK = (214, 112, 36)
-CAT_DEEP = (178, 84, 28)
-PINK = (244, 150, 158)
-BLUSH = (246, 130, 130)
-INK = (43, 30, 24)
-MUG = (205, 52, 58)
-MUG_DARK = (160, 36, 44)
-COFFEE = (72, 40, 20)
-COFFEE_LIGHT = (122, 76, 40)
-GOLD = (252, 205, 72)
-GREEN = (64, 160, 96)
-
-
-def paw_print(c, cx, cy, scale, angle, colour, alpha=1.0):
-    """One little paw print: a main pad with four toe beans."""
-    ca, sa = math.cos(angle), math.sin(angle)
-
-    def place(dx, dy):
-        return (cx + (dx * ca - dy * sa) * scale,
-                cy + (dx * sa + dy * ca) * scale)
-
-    x, y = place(0, 8)
-    c.ellipse(x, y, 20 * scale, 15 * scale, colour, alpha, angle)
-    for dx, dy in ((-24, -10), (-9, -18), (8, -18), (23, -10)):
-        x, y = place(dx, dy)
-        c.ellipse(x, y, 8 * scale, 11 * scale, colour, alpha, angle)
-
-
-def draw_room(c):
-    c.rect(0, 0, SIZE, SIZE, WALL)
-    # Gentle vertical wall panelling.
-    for x in range(64, SIZE, 128):
-        c.rect(x, 0, x + 5, 700, WALL_DARK, 0.55)
-    # Tabletop the whole drama sits on.
-    c.rect(0, 700, SIZE, SIZE, TABLE)
-    c.rect(0, 700, SIZE, 716, TABLE_DARK)
-    for y in (790, 880, 965):
-        c.rect(0, y, SIZE, y + 4, TABLE_DARK, 0.5)
-    for x in (150, 470, 800):
-        c.rect(x, 716, x + 4, SIZE, TABLE_DARK, 0.35)
-
-    # A hand-lettered sign. The cat has clearly rehearsed this.
-    c.thick_line(700, 0, 745, 78, 5, INK)
-    c.thick_line(955, 0, 925, 78, 5, INK)
-    c.rounded_rect(648, 72, 992, 252, 18, INK)
-    c.rounded_rect(660, 84, 980, 240, 14, CREAM)
-    draw_text(c, "NEVER", 820, 102, 8, INK)
-    draw_text(c, "HERE.", 820, 172, 8, INK)
-
-
-def draw_spill(c):
-    # The glossy evidence puddle, spreading across the foreground.
-    c.ellipse(705, 930, 335, 88, COFFEE)
-    c.ellipse(600, 905, 190, 58, COFFEE)
-    c.ellipse(845, 950, 180, 55, COFFEE)
-    c.ellipse(640, 905, 150, 30, COFFEE_LIGHT, 0.55)
-    c.ellipse(830, 945, 95, 18, COFFEE_LIGHT, 0.45)
-    c.ellipse(585, 895, 70, 12, (255, 240, 220), 0.35)
-    c.ellipse(805, 935, 46, 8, (255, 240, 220), 0.30)
-    # Splash droplets flung clear of the main puddle.
-    for x, y, r in ((395, 960, 13), (450, 990, 9), (985, 875, 12),
-                    (1010, 925, 8), (520, 845, 8), (950, 1000, 10),
-                    (365, 915, 8)):
-        c.ellipse(x, y, r, r * 0.72, COFFEE)
-
-
-
-def draw_mug(c):
-    # A foreground lobe of the puddle, in front of the cat's base,
-    # so the spill stays big and glossy in the final composition.
-    c.ellipse(825, 968, 250, 62, COFFEE)
-    c.ellipse(800, 950, 130, 24, COFFEE_LIGHT, 0.5)
-    c.ellipse(760, 942, 60, 10, (255, 240, 220), 0.3)
-    # Mug handle first, so the body overlaps its roots.
-    c.ring(918, 712, 78, 102, 30, MUG_DARK, angle=0.25)
-    c.ring(918, 712, 78, 102, 12, MUG, angle=0.25)
-    # The fallen mug itself: a fat red body tipped on its side.
-    c.ellipse(795, 762, 198, 138, MUG, angle=-0.32)
-    c.ellipse(795, 762, 198, 138, MUG_DARK, 0.0, angle=-0.32)
-    c.ellipse(760, 720, 150, 88, (232, 92, 96), 0.55, angle=-0.32)
-    # Open mouth facing the viewer, rim then dark coffee inside.
-    c.ellipse(648, 712, 98, 128, CREAM, angle=-0.18)
-    c.ellipse(648, 712, 80, 110, MUG_DARK, angle=-0.18)
-    c.ellipse(652, 718, 66, 94, COFFEE, angle=-0.18)
-    c.ellipse(630, 665, 26, 40, COFFEE_LIGHT, 0.7, angle=-0.18)
-    c.ellipse(618, 648, 10, 18, (255, 240, 220), 0.5, angle=-0.18)
-    # Last of the coffee still pouring out onto the table.
-    c.polygon([(600, 790), (665, 800), (700, 905), (620, 905)], COFFEE)
-    c.polygon([(622, 800), (645, 805), (665, 900), (640, 900)],
-              COFFEE_LIGHT, 0.6)
-
-    # The incriminating trail, drawn last so nothing can hide it:
-    # lighter paw prints pressed into the glossy puddle, walking
-    # away from the mug straight toward the very innocent cat.
-    paw_print(c, 680, 940, 1.1, -0.55, COFFEE_LIGHT, 0.95)
-    paw_print(c, 578, 900, 1.0, -0.95, COFFEE_LIGHT, 0.92)
-    paw_print(c, 500, 945, 0.95, -0.45, COFFEE_LIGHT, 0.88)
-
-
-def draw_cat(c):
-    # Soft shadow grounding the sitter.
-    c.ellipse(385, 925, 285, 62, (0, 0, 0), 0.28)
-
-    # Tail curled neatly around the front -- the pose of a cat who
-    # has definitely been sitting like this the whole time.
-    c.arc(385, 868, 272, 86, 8, 172, 66, CAT_DEEP)
-    c.arc(385, 868, 272, 86, 8, 172, 54, CAT)
-    for deg in (28, 52, 128, 152):
-        a = math.radians(deg)
-        x = 385 + 272 * math.cos(a)
-        y = 868 + 86 * math.sin(a)
-        c.thick_line(x - 6, y - 24, x + 6, y + 24, 15, CAT_DEEP, 0.75)
-    # Tail tip tucked in at the side, with a cream end.
-    c.ellipse(128, 862, 44, 34, CAT, angle=0.5)
-    c.ellipse(112, 850, 26, 20, CREAM, angle=0.5)
-
-    # Haunches and upright body.
-    c.ellipse(205, 800, 105, 150, CAT, angle=0.25)
-    c.ellipse(565, 800, 105, 150, CAT, angle=-0.25)
-    c.ellipse(385, 672, 232, 272, CAT)
-    c.ellipse(385, 712, 138, 196, CREAM)          # chest bib
-    # Faint tabby stripes on the shoulders.
-    for x, y, ang in ((215, 585, 0.6), (205, 660, 0.5),
-                      (555, 585, -0.6), (565, 660, -0.5)):
-        c.ellipse(x, y, 42, 13, CAT_DEEP, 0.55, angle=ang)
-
-    # Front legs pressed primly together, paws side by side.
-    c.rounded_rect(312, 640, 372, 905, 28, CAT)
-    c.rounded_rect(398, 640, 458, 905, 28, CAT)
-    c.rect(378, 660, 392, 900, CAT_DEEP, 0.35)     # seam between legs
-    c.ellipse(342, 905, 52, 34, CREAM)
-    c.ellipse(428, 905, 52, 34, CREAM)
-    for x in (324, 342, 360, 410, 428, 446):        # toe lines
-        c.thick_line(x, 884, x, 916, 5, CAT_DEEP, 0.7)
-    # ...except the right paw is still wet with coffee.
-    c.ellipse(440, 898, 30, 20, COFFEE, 0.9, angle=-0.3)
-    c.ellipse(418, 916, 18, 11, COFFEE, 0.9, angle=0.2)
-    c.ellipse(458, 918, 12, 8, COFFEE, 0.85)
-
-    # Ears, tall and alert.
-    c.polygon([(222, 318), (252, 118), (372, 232)], CAT)
-    c.polygon([(548, 318), (518, 118), (398, 232)], CAT)
-    c.polygon([(252, 292), (272, 172), (338, 238)], PINK)
-    c.polygon([(518, 292), (498, 172), (432, 238)], PINK)
-
-    # Head: big, round, impossible to ignore.
-    c.ellipse(385, 392, 218, 192, CAT)
-    c.polygon([(185, 430), (128, 500), (205, 520)], CAT)   # cheek fluff
-    c.polygon([(585, 430), (642, 500), (565, 520)], CAT)
-    # Forehead tabby stripes.
-    for x in (330, 385, 440):
-        c.thick_line(x, 222, x + (x - 385) // 6, 272, 17, CAT_DEEP, 0.8)
-    # Cream muzzle.
-    c.ellipse(385, 486, 128, 82, CREAM)
-
-    # Raised innocent brows.
-    c.arc(298, 322, 58, 34, 195, 345, 11, CAT_DEEP)
-    c.arc(472, 322, 58, 34, 195, 345, 11, CAT_DEEP)
-
-    # Enormous wide eyes, glancing conspicuously AWAY from the mug.
-    for cx in (298, 472):
-        c.ellipse(cx, 392, 64, 76, (255, 255, 255))
-        c.ellipse(cx - 22, 398, 35, 44, GREEN)
-        c.ellipse(cx - 24, 400, 18, 30, INK)
-        c.ellipse(cx - 36, 376, 11, 14, (255, 255, 255))
-        c.ellipse(cx - 12, 420, 6, 8, (255, 255, 255), 0.9)
-        c.arc(cx, 392, 64, 76, 180, 360, 7, INK, 0.85)   # upper lash line
-
-    # Blush, tiny nose, and the smallest possible mouth.
-    c.ellipse(232, 478, 42, 24, BLUSH, 0.5, angle=-0.2)
-    c.ellipse(538, 478, 42, 24, BLUSH, 0.5, angle=0.2)
-    c.polygon([(366, 458), (404, 458), (385, 480)], (226, 96, 110))
-    c.arc(368, 484, 18, 14, 15, 165, 6, INK)
-    c.arc(402, 484, 18, 14, 15, 165, 6, INK)
-
-    # Whiskers, fanned wide with outrage at the very suggestion.
-    for x0, y0, x1, y1 in ((300, 472, 150, 448), (298, 492, 148, 498),
-                           (302, 512, 168, 548), (470, 472, 620, 448),
-                           (472, 492, 622, 498), (468, 512, 602, 548)):
-        c.thick_line(x0, y0, x1, y1, 5, (255, 250, 238), 0.85)
-
-    # A small halo, tilted -- it slipped during... something.
-    c.ring(398, 138, 104, 27, 15, GOLD, angle=-0.16)
-    c.ring(398, 132, 104, 27, 6, (255, 236, 160), 0.9, angle=-0.16)
-
-
-def render():
-    c = Canvas(WALL)
-    draw_room(c)
-    draw_spill(c)      # puddle first, so the cat's wet paw stays visible
-    draw_cat(c)
-    draw_mug(c)        # mug in the foreground, overlapping the suspect
-    return c.downsample()
-
-
-def encode_png(rgb):
-    """Encode raw RGB bytes as a PNG using only zlib + struct."""
+def write_png(path, pixels):
+    """Write an 8-bit RGB PNG by hand."""
     raw = bytearray()
     stride = SIZE * 3
     for y in range(SIZE):
-        raw.append(0)                       # filter type: none
-        raw.extend(rgb[y * stride:(y + 1) * stride])
+        raw.append(0)  # filter: none
+        raw += pixels[y * stride:(y + 1) * stride]
 
     def chunk(tag, data):
-        body = tag + data
-        return (struct.pack(">I", len(data)) + body
-                + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF))
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
 
-    ihdr = struct.pack(">IIBBBBB", SIZE, SIZE, 8, 2, 0, 0, 0)
-    return (b"\x89PNG\r\n\x1a\n"
-            + chunk(b"IHDR", ihdr)
-            + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
-            + chunk(b"IEND", b""))
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", SIZE, SIZE,
+                                         8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+           + chunk(b"IEND", b""))
+    with open(path, "wb") as fh:
+        fh.write(png)
+
+
+# ----------------------------------------------------------------------
+# Palette
+# ----------------------------------------------------------------------
+CREAM = (255, 238, 210)
+WALL_TOP = (252, 236, 205)
+WALL_BOT = (240, 208, 165)
+TEAL_DARK = (24, 92, 102)
+TEAL = (32, 142, 152)
+TEAL_LIGHT = (96, 196, 198)
+WOOD_TOP = (172, 112, 64)
+WOOD_BOT = (116, 68, 36)
+WOOD_LINE = (88, 50, 26)
+FUR_LIGHT = (250, 172, 82)
+FUR = (238, 138, 52)
+FUR_DARK = (196, 94, 32)
+STRIPE = (176, 80, 28)
+PINK = (246, 152, 152)
+PINK_DEEP = (226, 110, 118)
+COFFEE = (64, 36, 20)
+COFFEE_LIGHT = (104, 62, 34)
+INK = (58, 34, 22)
+SHADOW = (70, 40, 22)
+WHITE = (255, 252, 244)
+
+
+def draw_room(c):
+    """Warm kitchen wall, morning window on the left, a framed fish."""
+    c.vgradient(0, 0, SIZE, 575, WALL_TOP, WALL_BOT)
+    # soft sun rays slanting in from the window
+    c.polygon([(90, 120), (360, 90), (760, 560), (300, 575)],
+              WHITE, alpha=0.10)
+    c.polygon([(70, 300), (330, 260), (620, 575), (180, 575)],
+              WHITE, alpha=0.08)
+
+    # window: frame, glowing panes, cross bars, sill
+    c.rect(48, 52, 316, 396, TEAL_DARK)
+    c.vgradient(68, 72, 276, 356, (196, 230, 222), (252, 244, 196))
+    c.ellipse(150, 150, 46, 46, (255, 226, 140))          # morning sun
+    c.ellipse(150, 150, 66, 66, (255, 226, 140), alpha=0.35)
+    c.ellipse(268, 140, 58, 24, WHITE, alpha=0.85)        # clouds
+    c.ellipse(300, 122, 40, 20, WHITE, alpha=0.85)
+    c.ellipse(120, 300, 52, 20, WHITE, alpha=0.7)
+    c.ellipse(182, 432, 112, 42, (140, 196, 150))         # distant hill
+    c.ellipse(292, 442, 76, 34, (112, 178, 132))
+    # frame and mullions redrawn over the scenery so nothing spills out
+    c.rect(48, 52, 316, 20, TEAL_DARK)
+    c.rect(48, 52, 20, 396, TEAL_DARK)
+    c.rect(344, 52, 20, 396, TEAL_DARK)
+    c.rect(48, 428, 316, 20, TEAL_DARK)
+    c.rect(196, 72, 18, 356, TEAL_DARK)                    # mullions
+    c.rect(68, 238, 276, 18, TEAL_DARK)
+    c.rect(36, 448, 340, 22, TEAL_DARK)                    # sill
+    # little plant on the sill, at the end the cat is not blocking
+    c.polygon([(104, 448), (112, 406), (156, 406), (164, 448)],
+              (198, 96, 64))
+    for dx, dy, rot in ((-24, -32, -0.7), (0, -46, 0.0), (24, -32, 0.7)):
+        c.ellipse(134 + dx, 406 + dy, 15, 32, (74, 156, 96), rot=rot)
+
+    # framed picture of a fish, upper right
+    c.rect(742, 76, 216, 172, (120, 74, 42))
+    c.rect(758, 92, 184, 140, (250, 242, 220))
+    c.ellipse(838, 162, 56, 30, TEAL)
+    c.polygon([(886, 162), (926, 130), (926, 194)], TEAL)
+    c.ellipse(806, 154, 7, 7, INK)
+    c.curve((792, 176), (806, 186), (824, 178), 5, TEAL_DARK)
+    for bx, by, br in ((786, 116, 8), (812, 104, 6), (906, 116, 7)):
+        c.ellipse(bx, by, br, br, TEAL_LIGHT, alpha=0.8)
+
+    # skirting board where wall meets table
+    c.rect(0, 540, SIZE, 34, TEAL_DARK, alpha=0.55)
+
+
+def draw_table(c):
+    """Wooden tabletop filling the lower half, in loose perspective."""
+    c.polygon([(0, 568), (SIZE, 528), (SIZE, SIZE), (0, SIZE)], WOOD_TOP)
+    # tonal bands get darker toward the viewer
+    for i in range(10):
+        t = i / 10.0
+        y_top = lerp(568, SIZE, t * t)
+        c.polygon([(0, y_top), (SIZE, y_top - 40 * (1 - t)),
+                   (SIZE, SIZE), (0, SIZE)],
+                  mix(WOOD_TOP, WOOD_BOT, t), alpha=0.55)
+    c.thick_line([(0, 568), (SIZE, 528)], 7, (214, 154, 96))  # back edge
+    # plank seams converging slightly
+    for x_top, x_bot in ((90, -60), (300, 190), (520, 470),
+                         (730, 760), (920, 1040)):
+        c.thick_line([(x_top, 560 - x_top * 0.04), (x_bot, SIZE)],
+                     5, WOOD_LINE, alpha=0.35)
+    # a few grain strokes
+    for pts in ([(60, 700), (240, 688), (420, 696)],
+                [(640, 640), (820, 628), (990, 636)],
+                [(80, 880), (300, 866), (470, 876)],
+                [(700, 900), (880, 888), (1010, 896)]):
+        c.curve(pts[0], pts[1], pts[2], 4, WOOD_LINE, alpha=0.28)
+
+
+def paw_print(c, cx, cy, scale, rot, color=COFFEE, alpha=0.88):
+    """One paw-print: main pad plus four toes."""
+    cosr, sinr = math.cos(rot), math.sin(rot)
+
+    def place(dx, dy):
+        return (cx + (dx * cosr - dy * sinr) * scale,
+                cy + (dx * sinr + dy * cosr) * scale)
+
+    x, y = place(0, 10)
+    c.ellipse(x, y, 24 * scale, 18 * scale, color, alpha=alpha, rot=rot)
+    for dx, dy in ((-30, -14), (-11, -24), (11, -24), (30, -14)):
+        x, y = place(dx, dy)
+        c.ellipse(x, y, 10 * scale, 13 * scale, color, alpha=alpha,
+                  rot=rot)
+
+
+def draw_spill(c):
+    """Glossy puddle, splash droplets and the incriminating prints."""
+    c.blob(835, 962, 215, 58,
+           [(3, 0.10, 0.6), (5, 0.06, 2.1), (8, 0.03, 4.0)],
+           COFFEE)
+    c.blob(820, 952, 180, 42,
+           [(3, 0.08, 1.2), (6, 0.05, 0.3)], COFFEE_LIGHT, alpha=0.55)
+    # glossy highlights
+    c.ellipse(745, 945, 74, 13, WHITE, alpha=0.30, rot=-0.06)
+    c.ellipse(905, 972, 52, 9, WHITE, alpha=0.22, rot=0.05)
+    c.ellipse(690, 972, 26, 6, WHITE, alpha=0.25)
+    # splash droplets flung clear of the puddle
+    for x, y, r in ((618, 905, 9), (652, 878, 6), (985, 895, 8),
+                    (1010, 935, 6), (600, 952, 6), (955, 862, 5)):
+        c.ellipse(x, y, r, r * 0.75, COFFEE, alpha=0.9)
+        c.ellipse(x - r * 0.3, y - r * 0.3, r * 0.32, r * 0.24,
+                  WHITE, alpha=0.5)
+
+
+def draw_cat(c):
+    """The suspect: bolt upright, composed, enormously innocent."""
+    head_clip = (365, 365, 178, 165)
+    body_clip = (365, 705, 212, 268)
+
+    # soft shadow pooling under the cat
+    c.ellipse(372, 962, 268, 56, SHADOW, alpha=0.30)
+
+    # ears (behind the head), inner-ear pink
+    c.polygon([(238, 308), (222, 122), (352, 208)], FUR)
+    c.polygon([(492, 308), (508, 122), (378, 208)], FUR)
+    c.polygon([(256, 282), (246, 162), (326, 216)], PINK)
+    c.polygon([(474, 282), (484, 162), (404, 216)], PINK)
+    c.polygon([(256, 282), (246, 162), (326, 216)], PINK_DEEP,
+               alpha=0.35)
+
+    # haunches and upright chest
+    c.ellipse(365, 782, 238, 222, FUR, grad=(FUR_LIGHT, FUR))
+    c.ellipse(365, 655, 182, 238, FUR, grad=(FUR_LIGHT, FUR))
+    # flank stripes, clipped to the body silhouette
+    for side in (-1, 1):
+        for i, yy in enumerate((600, 672, 744, 816)):
+            x0 = 365 + side * 205
+            x1 = 365 + side * (128 - i * 6)
+            c.curve((x0, yy), (365 + side * 168, yy + 26), (x1, yy + 8),
+                    24, STRIPE, alpha=0.50, clip=body_clip)
+    # cream bib
+    c.ellipse(365, 722, 96, 168, CREAM)
+    c.ellipse(365, 700, 96, 168, WHITE, alpha=0.25)
+
+    # hind feet planted primly at the sides
+    for fx in (188, 542):
+        c.ellipse(fx, 948, 96, 46, FUR_LIGHT)
+        c.ellipse(fx, 956, 78, 34, CREAM)
+        for tx in (-34, 0, 34):
+            c.thick_line([(fx + tx, 928), (fx + tx, 952)], 6,
+                         FUR_DARK, alpha=0.55)
+
+    # tail curled neatly around the front paws, tip tucked in
+    tail = c.bezier((158, 838), (168, 986), (452, 992), (588, 902),
+                    steps=48)
+    c.thick_line(tail, 68, FUR_DARK)
+    c.thick_line(tail, 56, FUR)
+    for i in range(6, 46, 8):  # tail bands
+        x, y = tail[i]
+        c.thick_line([(x - 6, y - 26), (x + 8, y + 26)], 15,
+                     STRIPE, alpha=0.65)
+    c.ellipse(588, 900, 30, 22, (252, 214, 160), rot=-0.7)  # tail tip
+
+    # left foreleg bent, paw pressed to its own chest: "who, me?"
+    c.curve((262, 596), (238, 706), (338, 724), 74, FUR)
+    c.curve((262, 596), (238, 706), (338, 724), 74, FUR_LIGHT,
+            alpha=0.35)
+    c.ellipse(358, 728, 63, 51, FUR_DARK, alpha=0.35, rot=-0.45)
+    c.ellipse(356, 722, 60, 48, CREAM, rot=-0.45)
+    for tx, ty in ((-30, -16), (-6, -26), (20, -20)):
+        c.thick_line([(356 + tx, 722 + ty), (356 + tx + 8, 722 + ty + 22)],
+                     6, FUR_DARK, alpha=0.5)
+
+    # right foreleg frozen mid-air, pointedly NOT touching the mug
+    c.curve((478, 596), (566, 626), (622, 556), 74, FUR)
+    c.curve((478, 596), (566, 626), (622, 556), 74, FUR_LIGHT,
+            alpha=0.35)
+    c.ellipse(640, 532, 56, 64, CREAM, rot=0.35)   # raised paw, pad out
+    c.ellipse(640, 548, 24, 20, PINK, rot=0.35)    # main bean
+    for tx, ty in ((-34, -34), (-6, -46), (24, -40)):
+        c.ellipse(640 + tx, 532 + ty, 12, 15, PINK, rot=0.35)
+    # one guilty coffee droplet clinging to the raised paw
+    c.polygon([(668, 578), (656, 606), (680, 606)], COFFEE)
+    c.ellipse(668, 608, 13, 12, COFFEE)
+    c.ellipse(663, 603, 4, 4, WHITE, alpha=0.6)
+
+    # head
+    c.ellipse(365, 365, 178, 165, FUR, grad=(FUR_LIGHT, FUR))
+    c.ellipse(300, 292, 110, 80, WHITE, alpha=0.16)  # window-light sheen
+    # forehead tabby stripes
+    for sx, lean in ((308, -14), (365, 0), (422, 14)):
+        c.curve((sx, 208), (sx + lean, 248), (sx + lean, 292), 19,
+                STRIPE, alpha=0.55, clip=head_clip)
+    # cheek stripes
+    for side in (-1, 1):
+        for yy in (408, 448):
+            c.curve((365 + side * 172, yy), (365 + side * 138, yy + 10),
+                    (365 + side * 112, yy + 4), 15, STRIPE, alpha=0.45,
+                    clip=head_clip)
+    # blush
+    c.ellipse(248, 452, 40, 22, PINK, alpha=0.38)
+    c.ellipse(482, 452, 40, 22, PINK, alpha=0.38)
+    # cream muzzle
+    c.ellipse(365, 462, 108, 66, CREAM)
+    c.ellipse(322, 448, 52, 40, CREAM)
+    c.ellipse(408, 448, 52, 40, CREAM)
+
+    # enormous innocent eyes, staring straight at the viewer
+    for ex in (288, 442):
+        c.ellipse(ex, 378, 54, 60, WHITE)
+        c.ellipse(ex, 382, 42, 50, (86, 168, 96))        # green iris
+        c.ellipse(ex, 382, 42, 50, (46, 120, 66), alpha=0.35)
+        c.ellipse(ex, 384, 21, 32, (26, 20, 18))          # pupil
+        c.ellipse(ex - 14, 356, 13, 13, WHITE)            # highlights
+        c.ellipse(ex + 13, 402, 7, 7, WHITE, alpha=0.9)
+        # upper lid line and a raised, blameless eyebrow
+        c.curve((ex - 52, 362), (ex, 314), (ex + 52, 362), 9, INK,
+                alpha=0.75)
+        c.curve((ex - 46, 298), (ex, 272), (ex + 46, 298), 11,
+                STRIPE, alpha=0.8)
+
+    # nose and the tiny round "o" of a cat who saw nothing
+    c.polygon([(338, 438), (392, 438), (365, 470)], PINK_DEEP)
+    c.ellipse(365, 442, 27, 12, PINK_DEEP)
+    c.ellipse(354, 438, 9, 5, WHITE, alpha=0.55)
+    c.thick_line([(365, 470), (365, 484)], 6, INK, alpha=0.7)
+    c.ellipse(365, 502, 17, 21, (96, 48, 40))
+    c.ellipse(365, 506, 10, 13, (140, 74, 66))
+
+    # whiskers fanned wide in alarm
+    for side in (-1, 1):
+        for dy, lift in ((-16, -34), (2, -6), (20, 24)):
+            c.curve((365 + side * 62, 458 + dy),
+                    (365 + side * 150, 452 + dy + lift * 0.4),
+                    (365 + side * 238, 446 + dy + lift), 6, WHITE,
+                    alpha=0.92)
+
+
+def draw_mug(c):
+    """The victim: a large teal mug on its side, still pouring."""
+    c.ellipse(812, 928, 218, 44, SHADOW, alpha=0.28)
+
+    # handle looped up in the air
+    c.curve((772, 662), (742, 528), (902, 516), 40, TEAL_DARK,
+            p3=(928, 706))
+    c.curve((772, 662), (742, 528), (902, 516), 28, TEAL, p3=(928, 706))
+    c.curve((764, 640), (748, 552), (856, 532), 9, TEAL_LIGHT,
+            alpha=0.8, p3=(908, 640))
+
+    # cylindrical body, axis tilted down toward the rim
+    base = (700, 745)
+    rim = (895, 835)
+    up = (45, -98)      # perpendicular offset toward the top side
+    down = (-45, 98)
+    body = [(base[0] + up[0], base[1] + up[1]),
+            (rim[0] + up[0], rim[1] + up[1]),
+            (rim[0] + down[0], rim[1] + down[1]),
+            (base[0] + down[0], base[1] + down[1])]
+    c.polygon(body, TEAL)
+    # glazed highlight band along the top, shade along the bottom
+    c.polygon([(base[0] + 38, base[1] - 84), (rim[0] + 38, rim[1] - 84),
+               (rim[0] + 12, rim[1] - 30), (base[0] + 12, base[1] - 30)],
+              WHITE, alpha=0.28)
+    c.polygon([(base[0] - 14, base[1] + 34), (rim[0] - 14, rim[1] + 34),
+               (rim[0] - 42, rim[1] + 92), (base[0] - 42, base[1] + 92)],
+              TEAL_DARK, alpha=0.45)
+    # a cream paw-print emblem on the mug, now sadly prophetic
+    paw_print(c, 792, 778, 0.85, 0.43, color=CREAM, alpha=0.9)
+    # base disc and rim
+    c.ellipse(base[0], base[1], 44, 108, TEAL_DARK, rot=0.43)
+    c.ellipse(base[0] - 6, base[1] - 4, 34, 92, TEAL, rot=0.43)
+    c.ellipse(rim[0], rim[1], 46, 110, CREAM, rot=0.43)
+    c.ellipse(rim[0], rim[1], 34, 92, COFFEE, rot=0.43)
+    c.ellipse(rim[0] - 8, rim[1] - 26, 18, 52, COFFEE_LIGHT,
+               alpha=0.8, rot=0.43)
+    c.curve((rim[0] + 18, rim[1] - 92), (rim[0] + 40, rim[1] - 58),
+            (rim[0] + 42, rim[1] - 18), 8, WHITE, alpha=0.55)
+
+    # the last of the coffee, still pouring from the lower lip
+    stream = c.bezier((908, 918), (930, 946), (936, 972), steps=24)
+    for i in range(len(stream) - 1):
+        wdt = lerp(24, 13, i / (len(stream) - 1))
+        c.thick_line([stream[i], stream[i + 1]], wdt, COFFEE)
+    c.curve((914, 926), (932, 950), (938, 970), 6, COFFEE_LIGHT,
+            alpha=0.9)
+    # ripple where the stream lands
+    c.ellipse(938, 978, 44, 11, COFFEE_LIGHT, alpha=0.8)
+    c.ellipse(938, 978, 26, 7, WHITE, alpha=0.25)
+
+
+def render():
+    c = Canvas()
+    draw_room(c)
+    draw_table(c)
+    draw_spill(c)
+    draw_cat(c)
+    # evidence: prints trailing from the spill straight back to the cat
+    paw_print(c, 648, 956, 0.95, -0.55)
+    paw_print(c, 552, 976, 0.80, -0.28)
+    draw_mug(c)
+    return c.downsample()
 
 
 def main():
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
     os.makedirs(out_dir, exist_ok=True)
-    path = os.path.join(out_dir, "entry.png")
-    with open(path, "wb") as fh:
-        fh.write(encode_png(render()))
+    write_png(os.path.join(out_dir, "entry.png"), render())
 
 
 if __name__ == "__main__":
